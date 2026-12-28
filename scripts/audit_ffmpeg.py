@@ -65,9 +65,12 @@ def audit_dir(target: str, lib_dir: Path) -> None:
                 f"Forbidden non-system runtime DLL dependency {d!r} in {avcodec.name}"
             )
     elif target.startswith("macos-"):
+        expected_arch = "arm64" if target.endswith("arm64") else "x86_64"
         for req in (b"h264_videotoolbox", b"hevc_videotoolbox"):
             assert req in avcodec_raw, f"Missing expected macOS HW codec {req!r} in {avcodec.name}"
         for b in bins:
+            archs = subprocess.check_output(["lipo", "-archs", str(b)], text=True).strip()
+            assert archs == expected_arch, f"Expected arch {expected_arch} for {b.name}, got {archs!r}"
             out = subprocess.check_output(["otool", "-L", str(b)], text=True)
             for line in out.splitlines()[1:]:
                 dep = line.strip().split()[0]

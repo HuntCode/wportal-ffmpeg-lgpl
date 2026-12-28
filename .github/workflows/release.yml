@@ -83,6 +83,9 @@ jobs:
 
           # 3. MIT Intel libvpl static dispatcher (QSV runtime loader, zero extra DLLs)
           git clone --depth 1 --branch "${LIBVPL_TAG}" https://github.com/intel/libvpl.git "${WORK_DIR}/libvpl"
+          # Fix upstream libvpl MinGW-UCRT macro clash (#if _MSC_VER < 1400 evaluates true when _MSC_VER is undefined)
+          sed -i 's/#if _MSC_VER < 1400/#if defined(_MSC_VER) \&\& _MSC_VER < 1400/' \
+            "${WORK_DIR}/libvpl/libvpl/src/windows/mfx_dispatcher_defs.h"
           cmake -S "${WORK_DIR}/libvpl" -B "${WORK_DIR}/libvpl_build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="${DEPS_PREFIX}" \
@@ -92,12 +95,19 @@ jobs:
             -DBUILD_TESTS=OFF
           cmake --build "${WORK_DIR}/libvpl_build" --parallel
           cmake --install "${WORK_DIR}/libvpl_build"
-          # Ensure static libstdc++/libgcc flags are present in vpl.pc so avcodec-62.dll has zero MinGW runtime DLL deps
-          if [[ -f "${DEPS_PREFIX}/lib/pkgconfig/vpl.pc" ]]; then
-            cat "${DEPS_PREFIX}/lib/pkgconfig/vpl.pc"
+          # Ensure static C++ & Win32 libs are listed in vpl.pc so FFmpeg configure/link succeeds cleanly
+          VPL_PC="$(find "${DEPS_PREFIX}" -name vpl.pc | head -n 1)"
+          if [[ -n "${VPL_PC}" ]]; then
+            export PKG_CONFIG_PATH="$(dirname "${VPL_PC}"):${PKG_CONFIG_PATH}"
+            if grep -q '^Libs.private:' "${VPL_PC}"; then
+              sed -i 's|^Libs.private:.*|& -lstdc++ -lole32 -lcfgmgr32 -ladvapi32 -luuid|' "${VPL_PC}"
+            else
+              echo 'Libs.private: -lstdc++ -lole32 -lcfgmgr32 -ladvapi32 -luuid' >> "${VPL_PC}"
+            fi
+            cat "${VPL_PC}"
           fi
 
-          # 4. Download & build official FFmpeg 8.1.4 (pure LGPLv2.1, --disable-libopenh264)
+          # 4. Download & build official FFmpeg 8.1.4 (pure LGPLv2.1, libopenh264 NOT enabled)
           curl -fL --retry 3 -o "${WORK_DIR}/ffmpeg.tar.xz" "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
           tar -xf "${WORK_DIR}/ffmpeg.tar.xz" -C "${WORK_DIR}"
           mkdir -p "${WORK_DIR}/ff_build"
@@ -109,7 +119,6 @@ jobs:
             --disable-gpl \
             --disable-nonfree \
             --disable-version3 \
-            --disable-libopenh264 \
             --enable-shared \
             --disable-static \
             --disable-debug \
@@ -134,6 +143,12 @@ jobs:
             --extra-cflags="-I${DEPS_PREFIX}/include -O2" \
             --extra-ldflags="-L${DEPS_PREFIX}/lib -static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lgcc -lgcc_eh -lwinpthread -Wl,-Bdynamic" \
             --pkg-config-flags="--static"
+
+          grep -qx "#define CONFIG_LIBOPENH264 0" config.h
+          grep -qx "#define CONFIG_GPL 0" config.h
+          grep -qx "#define CONFIG_NONFREE 0" config.h
+          grep -qx "#define CONFIG_GPLV3 0" config.h
+          grep -qx "#define CONFIG_LGPLV3 0" config.h
 
           make -j"$(nproc)"
           make install
@@ -177,7 +192,14 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
-          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          $msysBin = @(
+            "$env:RUNNER_TEMP\msys64\ucrt64\bin",
+            "D:\a\_temp\msys64\ucrt64\bin",
+            "C:\msys64\ucrt64\bin"
+          ) | Where-Object { Test-Path (Join-Path $_ "objdump.exe") } | Select-Object -First 1
+          if (-not $msysBin) { throw "Could not locate MSYS2 UCRT64 objdump.exe" }
+          Write-Host "Using objdump from: $msysBin"
+          $env:PATH = "$msysBin;$env:PATH"
           python scripts/audit_ffmpeg.py --target windows-x64 --lib-dir out_windows_x64/bin
 
       - name: Package windows-x64 archive
@@ -240,6 +262,7 @@ jobs:
             ff_arch: aarch64
     steps:
       - name: Install build dependencies
+        shell: bash
         run: |
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
@@ -252,6 +275,7 @@ jobs:
 
       - name: Resolve tag
         id: ver
+        shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
@@ -260,6 +284,7 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Build FFmpeg 8.1.4 (${{ matrix.target }}, pure LGPLv2.1, no openh264)
+        shell: bash
         run: |
           set -euo pipefail
           WORK_DIR="$(pwd)/work_linux"
@@ -274,14 +299,15 @@ jobs:
 
           # 1b. Ensure nasm >= 2.16 on x86_64 (FFmpeg 8.x AVX-512 asm)
           if [[ "${{ matrix.ff_arch }}" == "x86_64" ]]; then
-            curl -fL --retry 3 -o "${WORK_DIR}/nasm.tar.xz" "https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/nasm-2.16.03.tar.xz"
-            tar -xf "${WORK_DIR}/nasm.tar.xz" -C "${WORK_DIR}"
-            (cd "${WORK_DIR}/nasm-2.16.03" && ./configure --prefix="${DEPS_PREFIX}" && make -j"$(nproc)" && make install)
-            export PATH="${DEPS_PREFIX}/bin:${PATH}"
+            if curl -fL --retry 3 -o "${WORK_DIR}/nasm.tar.xz" "https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/nasm-2.16.03.tar.xz"; then
+              tar -xf "${WORK_DIR}/nasm.tar.xz" -C "${WORK_DIR}"
+              (cd "${WORK_DIR}/nasm-2.16.03" && ./configure --prefix="${DEPS_PREFIX}" && make -j"$(nproc)" && make install)
+              export PATH="${DEPS_PREFIX}/bin:${PATH}"
+            fi
             nasm --version
           fi
 
-          # 2. Download & build official FFmpeg 8.1.4
+          # 2. Download & build official FFmpeg 8.1.4 (pure LGPLv2.1, libopenh264 NOT enabled)
           curl -fL --retry 3 -o "${WORK_DIR}/ffmpeg.tar.xz" "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
           tar -xf "${WORK_DIR}/ffmpeg.tar.xz" -C "${WORK_DIR}"
           mkdir -p "${WORK_DIR}/ff_build"
@@ -292,7 +318,6 @@ jobs:
             --disable-gpl \
             --disable-nonfree \
             --disable-version3 \
-            --disable-libopenh264 \
             --enable-shared \
             --disable-static \
             --disable-debug \
@@ -321,6 +346,12 @@ jobs:
             --enable-hwaccels \
             --extra-cflags="-I${DEPS_PREFIX}/include -O2"
 
+          grep -qx "#define CONFIG_LIBOPENH264 0" config.h
+          grep -qx "#define CONFIG_GPL 0" config.h
+          grep -qx "#define CONFIG_NONFREE 0" config.h
+          grep -qx "#define CONFIG_GPLV3 0" config.h
+          grep -qx "#define CONFIG_LGPLV3 0" config.h
+
           make -j"$(nproc)"
           make install
 
@@ -336,6 +367,7 @@ jobs:
           python3 scripts/audit_ffmpeg.py --target "${{ matrix.target }}" --lib-dir "${OUT_ROOT}/lib"
 
       - name: Package ${{ matrix.target }} archive
+        shell: bash
         run: |
           python3 - << 'PY'
           import hashlib, json, stat, zipfile
@@ -448,7 +480,6 @@ jobs:
             --disable-gpl \
             --disable-nonfree \
             --disable-version3 \
-            --disable-libopenh264 \
             --enable-shared \
             --disable-static \
             --disable-debug \
@@ -468,6 +499,12 @@ jobs:
             --enable-audiotoolbox \
             --pkg-config=false \
             "${CROSS_FLAGS[@]}"
+
+          grep -qx "#define CONFIG_LIBOPENH264 0" config.h
+          grep -qx "#define CONFIG_GPL 0" config.h
+          grep -qx "#define CONFIG_NONFREE 0" config.h
+          grep -qx "#define CONFIG_GPLV3 0" config.h
+          grep -qx "#define CONFIG_LGPLV3 0" config.h
 
           make -j"$(sysctl -n hw.ncpu)"
           make install
