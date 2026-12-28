@@ -1,0 +1,598 @@
+name: Build & Release Pure-LGPLv2.1 FFmpeg (No OpenH264)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to publish (e.g. v8.1.4-lgpl.1)"
+        required: true
+        default: "v8.1.4-lgpl.1"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  FFMPEG_VERSION: "8.1.4"
+  NV_CODEC_HEADERS_TAG: "n12.2.72.0"
+  AMF_TAG: "v1.4.35"
+  LIBVPL_TAG: "v2.13.0"
+
+jobs:
+  build-windows-x64:
+    name: "Build (windows-x64)"
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up MSYS2 (UCRT64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-pkgconf
+            make
+            diffutils
+            tar
+            xz
+            curl
+            git
+
+      - name: Resolve tag
+        id: ver
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.version }}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build FFmpeg 8.1.4 (windows-x64, pure LGPLv2.1, no openh264)
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          WORK_DIR="$(pwd)/work_win"
+          DEPS_PREFIX="${WORK_DIR}/deps"
+          STAGE_DIR="${WORK_DIR}/stage"
+          mkdir -p "${WORK_DIR}" "${DEPS_PREFIX}/include" "${DEPS_PREFIX}/lib/pkgconfig" "${STAGE_DIR}"
+          export PKG_CONFIG_PATH="${DEPS_PREFIX}/lib/pkgconfig"
+
+          # 1. MIT header-only nv-codec-headers (NVENC / NVDEC runtime loader)
+          git clone --depth 1 --branch "${NV_CODEC_HEADERS_TAG}" https://github.com/FFmpeg/nv-codec-headers.git "${WORK_DIR}/nv-codec-headers"
+          make -C "${WORK_DIR}/nv-codec-headers" PREFIX="${DEPS_PREFIX}" install
+
+          # 2. MIT header-only AMD AMF SDK headers (AMF runtime loader)
+          git clone --depth 1 --branch "${AMF_TAG}" https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git "${WORK_DIR}/AMF"
+          mkdir -p "${DEPS_PREFIX}/include/AMF"
+          cp -r "${WORK_DIR}/AMF/amf/public/include/"* "${DEPS_PREFIX}/include/AMF/"
+
+          # 3. MIT Intel libvpl static dispatcher (QSV runtime loader, zero extra DLLs)
+          git clone --depth 1 --branch "${LIBVPL_TAG}" https://github.com/intel/libvpl.git "${WORK_DIR}/libvpl"
+          cmake -S "${WORK_DIR}/libvpl" -B "${WORK_DIR}/libvpl_build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${DEPS_PREFIX}" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_TOOLS=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DBUILD_TESTS=OFF
+          cmake --build "${WORK_DIR}/libvpl_build" --parallel
+          cmake --install "${WORK_DIR}/libvpl_build"
+          # Ensure static libstdc++/libgcc flags are present in vpl.pc so avcodec-62.dll has zero MinGW runtime DLL deps
+          if [[ -f "${DEPS_PREFIX}/lib/pkgconfig/vpl.pc" ]]; then
+            cat "${DEPS_PREFIX}/lib/pkgconfig/vpl.pc"
+          fi
+
+          # 4. Download & build official FFmpeg 8.1.4 (pure LGPLv2.1, --disable-libopenh264)
+          curl -fL --retry 3 -o "${WORK_DIR}/ffmpeg.tar.xz" "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          tar -xf "${WORK_DIR}/ffmpeg.tar.xz" -C "${WORK_DIR}"
+          mkdir -p "${WORK_DIR}/ff_build"
+          cd "${WORK_DIR}/ff_build"
+          "${WORK_DIR}/ffmpeg-${FFMPEG_VERSION}/configure" \
+            --prefix="${STAGE_DIR}" \
+            --arch=x86_64 \
+            --target-os=mingw32 \
+            --disable-gpl \
+            --disable-nonfree \
+            --disable-version3 \
+            --disable-libopenh264 \
+            --enable-shared \
+            --disable-static \
+            --disable-debug \
+            --enable-stripping \
+            --disable-programs \
+            --disable-doc \
+            --disable-avdevice \
+            --disable-avformat \
+            --disable-avfilter \
+            --disable-autodetect \
+            --enable-w32threads \
+            --disable-pthreads \
+            --enable-d3d11va \
+            --enable-dxva2 \
+            --enable-mediafoundation \
+            --enable-ffnvcodec \
+            --enable-nvenc \
+            --enable-nvdec \
+            --enable-amf \
+            --enable-libvpl \
+            --enable-hwaccels \
+            --extra-cflags="-I${DEPS_PREFIX}/include -O2" \
+            --extra-ldflags="-L${DEPS_PREFIX}/lib -static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lgcc -lgcc_eh -lwinpthread -Wl,-Bdynamic" \
+            --pkg-config-flags="--static"
+
+          make -j"$(nproc)"
+          make install
+
+          # Organize clean 4-lib Windows output (bin/*.dll + lib/*.lib + include/*)
+          OUT_ROOT="$(pwd)/../../out_windows_x64"
+          rm -rf "${OUT_ROOT}"
+          mkdir -p "${OUT_ROOT}/bin" "${OUT_ROOT}/lib" "${OUT_ROOT}/include"
+          for mod in libavcodec libavutil libswresample libswscale; do
+            cp -a "${STAGE_DIR}/include/${mod}" "${OUT_ROOT}/include/${mod}"
+          done
+          cp -f "${STAGE_DIR}/bin/avcodec-62.dll" "${OUT_ROOT}/bin/"
+          cp -f "${STAGE_DIR}/bin/avutil-60.dll" "${OUT_ROOT}/bin/"
+          cp -f "${STAGE_DIR}/bin/swresample-6.dll" "${OUT_ROOT}/bin/"
+          cp -f "${STAGE_DIR}/bin/swscale-9.dll" "${OUT_ROOT}/bin/"
+          for name in avcodec avutil swresample swscale; do
+            if [[ -f "${STAGE_DIR}/lib/${name}.lib" ]]; then
+              cp -f "${STAGE_DIR}/lib/${name}.lib" "${OUT_ROOT}/lib/${name}.lib"
+            elif [[ -f "${STAGE_DIR}/bin/${name}-"*.def ]]; then
+              def_file="$(ls "${STAGE_DIR}/bin/${name}-"*.def | head -n 1)"
+              dlltool -d "${def_file}" -l "${OUT_ROOT}/lib/${name}.lib" -m i386:x86-64
+            elif [[ -f "${STAGE_DIR}/lib/lib${name}.dll.a" ]]; then
+              cp -f "${STAGE_DIR}/lib/lib${name}.dll.a" "${OUT_ROOT}/lib/${name}.lib"
+            fi
+          done
+          ls -lh "${OUT_ROOT}/bin" "${OUT_ROOT}/lib"
+
+      - name: Generate MSVC import libraries (.lib) and audit Windows binaries
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $libExe = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "lib.exe" | Where-Object { $_.FullName -match "Hostx64\\x64\\lib\.exe$" } | Select-Object -First 1 -ExpandProperty FullName
+          Write-Host "Using MSVC lib.exe: $libExe"
+          foreach ($pair in @(@("avcodec","62"), @("avutil","60"), @("swresample","6"), @("swscale","9"))) {
+            $name = $pair[0]; $ver = $pair[1]
+            $def = Get-ChildItem -Path "work_win" -Recurse -Filter "$name-$ver.def" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            if ($def) {
+              Write-Host "Generating $name.lib from $def"
+              & $libExe /nologo /machine:x64 "/def:$def" "/out:out_windows_x64/lib/$name.lib"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          python scripts/audit_ffmpeg.py --target windows-x64 --lib-dir out_windows_x64/bin
+
+      - name: Package windows-x64 archive
+        shell: bash
+        run: |
+          python3 - << 'PY'
+          import hashlib, json, zipfile
+          from pathlib import Path
+
+          tag = "${{ steps.ver.outputs.tag }}"
+          ff_ver = "${{ env.FFMPEG_VERSION }}"
+          out_root = Path("out_windows_x64")
+          dist = Path("dist")
+          dist.mkdir(parents=True, exist_ok=True)
+          out_zip = dist / "wportal-ffmpeg-lgpl-windows-x64.zip"
+
+          files = {}
+          with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for p in sorted(out_root.rglob("*")):
+                  if p.is_file():
+                      rel = p.relative_to(out_root).as_posix()
+                      zf.write(p, rel)
+                      if rel.startswith("bin/"):
+                          files[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+              manifest = {
+                  "name": "wportal-ffmpeg-lgpl",
+                  "ffmpeg_version": ff_ver,
+                  "version": tag.lstrip("v"),
+                  "tag": tag,
+                  "target": "windows-x64",
+                  "license": "LGPL-2.1-or-later",
+                  "openh264": False,
+                  "binaries": files,
+              }
+              zf.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
+              zf.write("README.md", "README.md")
+          print(f"[SUCCESS] Packed {out_zip} ({out_zip.stat().st_size / 1048576:.2f} MB)")
+          PY
+
+      - name: Upload windows-x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wportal-ffmpeg-lgpl-windows-x64
+          path: dist/wportal-ffmpeg-lgpl-windows-x64.zip
+
+  build-linux:
+    name: "Build (${{ matrix.target }})"
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ubuntu:22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            os: ubuntu-24.04
+            ff_arch: x86_64
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            ff_arch: aarch64
+    steps:
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git nasm pkg-config python3 xz-utils \
+            libva-dev libdrm-dev binutils
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.version }}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build FFmpeg 8.1.4 (${{ matrix.target }}, pure LGPLv2.1, no openh264)
+        run: |
+          set -euo pipefail
+          WORK_DIR="$(pwd)/work_linux"
+          DEPS_PREFIX="${WORK_DIR}/deps"
+          STAGE_DIR="${WORK_DIR}/stage"
+          mkdir -p "${WORK_DIR}" "${DEPS_PREFIX}/include" "${DEPS_PREFIX}/lib/pkgconfig" "${STAGE_DIR}"
+          export PKG_CONFIG_PATH="${DEPS_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+          # 1. MIT header-only nv-codec-headers (NVENC / NVDEC runtime loader)
+          git clone --depth 1 --branch "${NV_CODEC_HEADERS_TAG}" https://github.com/FFmpeg/nv-codec-headers.git "${WORK_DIR}/nv-codec-headers"
+          make -C "${WORK_DIR}/nv-codec-headers" PREFIX="${DEPS_PREFIX}" install
+
+          # 1b. Ensure nasm >= 2.16 on x86_64 (FFmpeg 8.x AVX-512 asm)
+          if [[ "${{ matrix.ff_arch }}" == "x86_64" ]]; then
+            curl -fL --retry 3 -o "${WORK_DIR}/nasm.tar.xz" "https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/nasm-2.16.03.tar.xz"
+            tar -xf "${WORK_DIR}/nasm.tar.xz" -C "${WORK_DIR}"
+            (cd "${WORK_DIR}/nasm-2.16.03" && ./configure --prefix="${DEPS_PREFIX}" && make -j"$(nproc)" && make install)
+            export PATH="${DEPS_PREFIX}/bin:${PATH}"
+            nasm --version
+          fi
+
+          # 2. Download & build official FFmpeg 8.1.4
+          curl -fL --retry 3 -o "${WORK_DIR}/ffmpeg.tar.xz" "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          tar -xf "${WORK_DIR}/ffmpeg.tar.xz" -C "${WORK_DIR}"
+          mkdir -p "${WORK_DIR}/ff_build"
+          cd "${WORK_DIR}/ff_build"
+          "${WORK_DIR}/ffmpeg-${FFMPEG_VERSION}/configure" \
+            --prefix="${STAGE_DIR}" \
+            --arch="${{ matrix.ff_arch }}" \
+            --disable-gpl \
+            --disable-nonfree \
+            --disable-version3 \
+            --disable-libopenh264 \
+            --enable-shared \
+            --disable-static \
+            --disable-debug \
+            --enable-stripping \
+            --disable-programs \
+            --disable-doc \
+            --disable-avdevice \
+            --disable-avformat \
+            --disable-avfilter \
+            --disable-xlib \
+            --disable-libxcb \
+            --disable-zlib \
+            --disable-bzlib \
+            --disable-lzma \
+            --disable-sdl2 \
+            --disable-vulkan \
+            --disable-alsa \
+            --disable-sndio \
+            --enable-vaapi \
+            --enable-libdrm \
+            --enable-v4l2-m2m \
+            --enable-ffnvcodec \
+            --enable-nvenc \
+            --enable-nvdec \
+            --enable-cuvid \
+            --enable-hwaccels \
+            --extra-cflags="-I${DEPS_PREFIX}/include -O2"
+
+          make -j"$(nproc)"
+          make install
+
+          cd -
+          OUT_ROOT="$(pwd)/out_${{ matrix.target }}"
+          rm -rf "${OUT_ROOT}"
+          mkdir -p "${OUT_ROOT}/include" "${OUT_ROOT}/lib"
+          for mod in libavcodec libavutil libswresample libswscale; do
+            cp -a "${STAGE_DIR}/include/${mod}" "${OUT_ROOT}/include/${mod}"
+            real_so="$(find "${STAGE_DIR}/lib" -maxdepth 1 -type f -name "${mod}.so.*.*.*" | sort | head -n 1)"
+            cp -f "${real_so}" "${OUT_ROOT}/lib/"
+          done
+          python3 scripts/audit_ffmpeg.py --target "${{ matrix.target }}" --lib-dir "${OUT_ROOT}/lib"
+
+      - name: Package ${{ matrix.target }} archive
+        run: |
+          python3 - << 'PY'
+          import hashlib, json, stat, zipfile
+          from pathlib import Path
+
+          target = "${{ matrix.target }}"
+          tag = "${{ steps.ver.outputs.tag }}"
+          ff_ver = "${{ env.FFMPEG_VERSION }}"
+          out_root = Path(f"out_{target}")
+          dist = Path("dist")
+          dist.mkdir(parents=True, exist_ok=True)
+          out_zip = dist / f"wportal-ffmpeg-lgpl-{target}.zip"
+
+          files = {}
+          with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for p in sorted(out_root.rglob("*")):
+                  if p.is_file() and not p.is_symlink():
+                      rel = p.relative_to(out_root).as_posix()
+                      zf.write(p, rel)
+                      if rel.startswith("lib/"):
+                          files[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+              manifest = {
+                  "name": "wportal-ffmpeg-lgpl",
+                  "ffmpeg_version": ff_ver,
+                  "version": tag.lstrip("v"),
+                  "tag": tag,
+                  "target": target,
+                  "license": "LGPL-2.1-or-later",
+                  "openh264": False,
+                  "binaries": files,
+              }
+              zf.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
+              zf.write("README.md", "README.md")
+          print(f"[SUCCESS] Packed {out_zip} ({out_zip.stat().st_size / 1048576:.2f} MB)")
+          PY
+
+      - name: Upload ${{ matrix.target }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wportal-ffmpeg-lgpl-${{ matrix.target }}
+          path: dist/wportal-ffmpeg-lgpl-${{ matrix.target }}.zip
+
+  build-macos:
+    name: "Build (${{ matrix.target }})"
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            arch: arm64
+            ff_arch: arm64
+          - target: macos-x64
+            arch: x64
+            ff_arch: x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install nasm for x86_64 assembly
+        if: matrix.ff_arch == 'x86_64'
+        run: |
+          brew install nasm
+
+      - name: Resolve tag
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.version }}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build FFmpeg 8.1.4 (${{ matrix.target }}, pure LGPLv2.1, no openh264)
+        run: |
+          set -euo pipefail
+          DEPLOY_TARGET="13.0"
+          FF_ARCH="${{ matrix.ff_arch }}"
+          WORK_DIR="$(pwd)/work_mac"
+          STAGE_DIR="${WORK_DIR}/stage"
+          BUILD_DIR="${WORK_DIR}/build"
+          mkdir -p "${WORK_DIR}" "${STAGE_DIR}" "${BUILD_DIR}"
+
+          curl -fL --retry 3 -o "${WORK_DIR}/ffmpeg.tar.xz" "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          tar -xf "${WORK_DIR}/ffmpeg.tar.xz" -C "${WORK_DIR}"
+
+          HOST_ARCH="$(uname -m)"
+          CROSS_FLAGS=()
+          if [[ "${HOST_ARCH}" != "${FF_ARCH}" ]]; then
+            CROSS_FLAGS+=(--enable-cross-compile --arch="${FF_ARCH}" --target-os=darwin)
+          fi
+
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          CFLAGS="-arch ${FF_ARCH} -mmacosx-version-min=${DEPLOY_TARGET} -isysroot ${SDK_PATH} -O2"
+          LDFLAGS="-arch ${FF_ARCH} -mmacosx-version-min=${DEPLOY_TARGET} -isysroot ${SDK_PATH}"
+
+          export MACOSX_DEPLOYMENT_TARGET="${DEPLOY_TARGET}"
+          pushd "${BUILD_DIR}" >/dev/null
+          "${WORK_DIR}/ffmpeg-${FFMPEG_VERSION}/configure" \
+            --prefix="${STAGE_DIR}" \
+            --cc="clang" \
+            --cxx="clang++" \
+            --extra-cflags="${CFLAGS}" \
+            --extra-ldflags="${LDFLAGS}" \
+            --disable-gpl \
+            --disable-nonfree \
+            --disable-version3 \
+            --disable-libopenh264 \
+            --enable-shared \
+            --disable-static \
+            --disable-debug \
+            --disable-programs \
+            --disable-doc \
+            --disable-avdevice \
+            --disable-avformat \
+            --disable-avfilter \
+            --disable-xlib \
+            --disable-libxcb \
+            --disable-zlib \
+            --disable-bzlib \
+            --disable-lzma \
+            --disable-sdl2 \
+            --disable-securetransport \
+            --enable-videotoolbox \
+            --enable-audiotoolbox \
+            --pkg-config=false \
+            "${CROSS_FLAGS[@]}"
+
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+          popd >/dev/null
+
+          OUT_ROOT="$(pwd)/out_${{ matrix.target }}"
+          rm -rf "${OUT_ROOT}"
+          mkdir -p "${OUT_ROOT}/include" "${OUT_ROOT}/lib"
+          for mod in libavcodec libavutil libswresample libswscale; do
+            cp -a "${STAGE_DIR}/include/${mod}" "${OUT_ROOT}/include/${mod}"
+          done
+
+          declare -a COPIED_DYLIBS=()
+          for libname in libavcodec libavutil libswresample libswscale; do
+            real_dylib="$(find "${STAGE_DIR}/lib" -maxdepth 1 -type f \( -name "${libname}.*.*.*.dylib" -o -name "${libname}.*.dylib" \) | sort | head -n 1)"
+            major_ver="$(otool -D "${real_dylib}" | tail -n 1 | sed -E 's/.*\.([0-9]+)\.dylib$/\1/')"
+            major_name="${libname}.${major_ver}.dylib"
+            cp -f "${real_dylib}" "${OUT_ROOT}/lib/${major_name}"
+            chmod 755 "${OUT_ROOT}/lib/${major_name}"
+            COPIED_DYLIBS+=("${major_name}")
+          done
+
+          for major_name in "${COPIED_DYLIBS[@]}"; do
+            target="${OUT_ROOT}/lib/${major_name}"
+            install_name_tool -id "@rpath/${major_name}" "${target}"
+            while IFS= read -r dep; do
+              dep_base="$(basename "${dep}")"
+              for cand in "${COPIED_DYLIBS[@]}"; do
+                cand_prefix="${cand%%.*}"
+                if [[ "${dep_base}" == "${cand_prefix}"*.dylib && "${dep}" != "@rpath/${cand}" ]]; then
+                  install_name_tool -change "${dep}" "@rpath/${cand}" "${target}"
+                fi
+              done
+            done < <(otool -L "${target}" | tail -n +2 | awk '{print $1}')
+          done
+
+          python3 scripts/audit_ffmpeg.py --target "${{ matrix.target }}" --lib-dir "${OUT_ROOT}/lib"
+
+      - name: Package ${{ matrix.target }} archive
+        run: |
+          python3 - << 'PY'
+          import hashlib, json, zipfile
+          from pathlib import Path
+
+          target = "${{ matrix.target }}"
+          tag = "${{ steps.ver.outputs.tag }}"
+          ff_ver = "${{ env.FFMPEG_VERSION }}"
+          out_root = Path(f"out_{target}")
+          dist = Path("dist")
+          dist.mkdir(parents=True, exist_ok=True)
+          out_zip = dist / f"wportal-ffmpeg-lgpl-{target}.zip"
+
+          files = {}
+          with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for p in sorted(out_root.rglob("*")):
+                  if p.is_file() and not p.is_symlink():
+                      rel = p.relative_to(out_root).as_posix()
+                      zf.write(p, rel)
+                      if rel.startswith("lib/"):
+                          files[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+              manifest = {
+                  "name": "wportal-ffmpeg-lgpl",
+                  "ffmpeg_version": ff_ver,
+                  "version": tag.lstrip("v"),
+                  "tag": tag,
+                  "target": target,
+                  "license": "LGPL-2.1-or-later",
+                  "openh264": False,
+                  "binaries": files,
+              }
+              zf.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
+              zf.write("README.md", "README.md")
+          print(f"[SUCCESS] Packed {out_zip} ({out_zip.stat().st_size / 1048576:.2f} MB)")
+          PY
+
+      - name: Upload ${{ matrix.target }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wportal-ffmpeg-lgpl-${{ matrix.target }}
+          path: dist/wportal-ffmpeg-lgpl-${{ matrix.target }}.zip
+
+  release:
+    name: "Publish GitHub Release"
+    needs:
+      - build-windows-x64
+      - build-linux
+      - build-macos
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all target archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist_all
+          merge-multiple: true
+
+      - name: Compute checksums & create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.version }}"
+          fi
+          cd dist_all
+          sha256sum wportal-ffmpeg-lgpl-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+
+          cat << 'EOF' > release_notes.md
+          Pure **LGPL-2.1-or-later** FFmpeg `8.1.4` 4-library shared builds (`avcodec-62`, `avutil-60`, `swresample-6`, `swscale-9`) with `--disable-gpl --disable-nonfree --disable-version3 --disable-libopenh264`:
+
+          - `windows-x64`: D3D11VA + DXVA2 + `h264_mf` + `h264_nvenc` + `h264_amf` + `h264_qsv` (zero MinGW runtime DLLs)
+          - `linux-x64` / `linux-arm64`: VA-API (`h264_vaapi`) + V4L2 M2M (`h264_v4l2m2m`) + NVENC/CUVID (`h264_nvenc`), Ubuntu 22.04 GLIBC baseline
+          - `macos-arm64` / `macos-x64`: VideoToolbox + AudioToolbox (macOS 13.0+ deployment target, `@rpath/` normalized, zero Homebrew runtime deps)
+
+          All binaries pass automated compliance audits verifying zero `openh264` / GPL / nonfree markers.
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist_all/* --clobber
+          else
+            gh release create "${TAG}" dist_all/* \
+              --title "wportal-ffmpeg-lgpl ${TAG}" \
+              --notes-file release_notes.md
+          fi
