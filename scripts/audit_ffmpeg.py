@@ -55,15 +55,16 @@ def audit_dir(target: str, lib_dir: Path) -> None:
     if target.startswith("windows-"):
         for req in (b"h264_mf", b"h264_nvenc", b"h264_amf", b"h264_qsv", b"d3d11va"):
             assert req in avcodec_raw, f"Missing expected Windows HW codec {req!r} in {avcodec.name}"
-        # Verify zero non-system MinGW/MSYS2 DLL dependencies
-        out = subprocess.check_output(["objdump", "-p", str(avcodec)], text=True, errors="replace")
-        dlls = [m.group(1) for m in re.finditer(r"DLL Name:\s*(\S+)", out)]
-        print(f"[AUDIT] {avcodec.name} DLL imports: {dlls}")
-        for d in dlls:
-            dl = d.lower()
-            assert not dl.startswith(("libgcc", "libstdc++", "libwinpthread", "zlib", "libbz2", "liblzma", "libiconv", "libopenh264")), (
-                f"Forbidden non-system runtime DLL dependency {d!r} in {avcodec.name}"
-            )
+        # Verify zero non-system MinGW/MSYS2 DLL dependencies across all 4 DLLs
+        for b in bins:
+            out = subprocess.check_output(["objdump", "-p", str(b)], text=True, errors="replace")
+            dlls = [m.group(1) for m in re.finditer(r"DLL Name:\s*(\S+)", out)]
+            print(f"[AUDIT] {b.name} DLL imports: {dlls}")
+            for d in dlls:
+                dl = d.lower()
+                assert not dl.startswith(("libgcc", "libstdc++", "libwinpthread", "zlib", "libbz2", "liblzma", "libiconv", "libopenh264")), (
+                    f"Forbidden non-system runtime DLL dependency {d!r} in {b.name}"
+                )
     elif target.startswith("macos-"):
         expected_arch = "arm64" if target.endswith("arm64") else "x86_64"
         for req in (b"h264_videotoolbox", b"hevc_videotoolbox"):

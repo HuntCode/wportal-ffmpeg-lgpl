@@ -109,6 +109,8 @@ jobs:
           fi
 
           # 4. Download & build official FFmpeg 8.1.4 (pure LGPLv2.1, libopenh264 NOT enabled)
+          # Remove dynamic winpthread import stubs so GCC/libstdc++ ALWAYS links libwinpthread.a statically
+          rm -f /ucrt64/lib/libwinpthread.dll.a /ucrt64/lib/libpthread.dll.a
           DEPS_WIN="$(cygpath -m "${DEPS_PREFIX}")"
           curl -fL --retry 3 -o "${WORK_DIR}/ffmpeg.tar.xz" "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
           tar -xf "${WORK_DIR}/ffmpeg.tar.xz" -C "${WORK_DIR}"
@@ -414,7 +416,7 @@ jobs:
 
   build-macos:
     name: "Build (${{ matrix.target }})"
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -475,8 +477,8 @@ jobs:
           pushd "${BUILD_DIR}" >/dev/null
           "${WORK_DIR}/ffmpeg-${FFMPEG_VERSION}/configure" \
             --prefix="${STAGE_DIR}" \
-            --cc="clang" \
-            --cxx="clang++" \
+            --cc="clang -arch ${FF_ARCH}" \
+            --cxx="clang++ -arch ${FF_ARCH}" \
             --extra-cflags="${CFLAGS}" \
             --extra-ldflags="${LDFLAGS}" \
             --disable-gpl \
