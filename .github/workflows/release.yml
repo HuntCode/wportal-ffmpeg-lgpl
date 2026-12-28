@@ -18,7 +18,7 @@ permissions:
 env:
   FFMPEG_VERSION: "8.1.4"
   NV_CODEC_HEADERS_TAG: "n12.2.72.0"
-  AMF_TAG: "v1.4.35"
+  AMF_TAG: "v1.5.0"
   LIBVPL_TAG: "v2.13.0"
 
 jobs:
@@ -95,19 +95,21 @@ jobs:
             -DBUILD_TESTS=OFF
           cmake --build "${WORK_DIR}/libvpl_build" --parallel
           cmake --install "${WORK_DIR}/libvpl_build"
-          # Ensure static C++ & Win32 libs are listed in vpl.pc so FFmpeg configure/link succeeds cleanly
+          # Ensure static C++ & Win32 libs are listed in vpl.pc so avcodec-62.dll has zero MinGW runtime DLL deps
           VPL_PC="$(find "${DEPS_PREFIX}" -name vpl.pc | head -n 1)"
           if [[ -n "${VPL_PC}" ]]; then
             export PKG_CONFIG_PATH="$(dirname "${VPL_PC}"):${PKG_CONFIG_PATH}"
+            sed -i 's|-lstdc++|-Wl,-Bstatic -lstdc++ -lwinpthread -Wl,-Bdynamic|g' "${VPL_PC}"
             if grep -q '^Libs.private:' "${VPL_PC}"; then
-              sed -i 's|^Libs.private:.*|& -lstdc++ -lole32 -lcfgmgr32 -ladvapi32 -luuid|' "${VPL_PC}"
+              sed -i 's|^Libs.private:.*|& -lole32 -lcfgmgr32 -ladvapi32 -luuid -Wl,-Bstatic -lstdc++ -lwinpthread -Wl,-Bdynamic|' "${VPL_PC}"
             else
-              echo 'Libs.private: -lstdc++ -lole32 -lcfgmgr32 -ladvapi32 -luuid' >> "${VPL_PC}"
+              echo 'Libs.private: -lole32 -lcfgmgr32 -ladvapi32 -luuid -Wl,-Bstatic -lstdc++ -lwinpthread -Wl,-Bdynamic' >> "${VPL_PC}"
             fi
             cat "${VPL_PC}"
           fi
 
           # 4. Download & build official FFmpeg 8.1.4 (pure LGPLv2.1, libopenh264 NOT enabled)
+          DEPS_WIN="$(cygpath -m "${DEPS_PREFIX}")"
           curl -fL --retry 3 -o "${WORK_DIR}/ffmpeg.tar.xz" "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
           tar -xf "${WORK_DIR}/ffmpeg.tar.xz" -C "${WORK_DIR}"
           mkdir -p "${WORK_DIR}/ff_build"
@@ -140,9 +142,9 @@ jobs:
             --enable-amf \
             --enable-libvpl \
             --enable-hwaccels \
-            --extra-cflags="-I${DEPS_PREFIX}/include -O2" \
-            --extra-ldflags="-L${DEPS_PREFIX}/lib -static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lgcc -lgcc_eh -lwinpthread -Wl,-Bdynamic" \
-            --pkg-config-flags="--static"
+            --extra-cflags="-I${DEPS_WIN}/include -O2" \
+            --extra-ldflags="-L${DEPS_WIN}/lib -static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lgcc -lgcc_eh -lwinpthread -Wl,-Bdynamic" \
+            --pkg-config-flags="--static" || { tail -n 50 ffbuild/config.log; exit 1; }
 
           grep -qx "#define CONFIG_LIBOPENH264 0" config.h
           grep -qx "#define CONFIG_GPL 0" config.h
@@ -498,7 +500,7 @@ jobs:
             --enable-videotoolbox \
             --enable-audiotoolbox \
             --pkg-config=false \
-            "${CROSS_FLAGS[@]}"
+            ${CROSS_FLAGS[@]+"${CROSS_FLAGS[@]}"}
 
           grep -qx "#define CONFIG_LIBOPENH264 0" config.h
           grep -qx "#define CONFIG_GPL 0" config.h
